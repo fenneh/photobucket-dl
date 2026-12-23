@@ -9,12 +9,13 @@ For CLI usage and external API documentation, see `llms.txt`.
 pip install -e .                  # editable install (core: requests only)
 pip install -e '.[browser]'       # include optional browser-cookie3 extra
 python -m photobucket_dl --help   # run CLI directly from source
+pytest                            # run offline unit tests in tests/
 ruff check .                      # lint (ruff is configured in pyproject.toml, install separately)
 ruff format --check .             # format check
 uv build                          # build wheel/sdist via hatchling
 ```
 
-There is currently no `tests/` suite and no `.github/workflows/` CI configuration in this repository. If you add tests, keep them completely offline (mock `requests.Session` or `Client`); never make live requests against `app.photobucket.com`.
+Keep all tests under `tests/` completely offline (mock `requests.Session` or `Client`); never make live requests against `app.photobucket.com`. There is currently no `.github/workflows/` CI configuration in this repository.
 
 ## Repository layout
 
@@ -58,7 +59,7 @@ llms.txt               # Dense CLI + Python API reference
 
 ## Known quirks
 
-- `Media` dataclass is defined in `client.py` and imported in `cli.py`, but `Client.list_media()` currently returns raw GraphQL `dict` items rather than `Media` instances.
+- `Media` dataclass is defined in `client.py`, but `Client.list_media()` currently returns raw GraphQL `dict` items rather than `Media` instances.
 - `run_download()` shares a single `Client` (and its `self.s3` `requests.Session`) across `ThreadPoolExecutor` worker threads.
 - `manifest.json` currently writes only `{"user_id": ..., "buckets": [{"id", "title", "media_count"}]}` (summary metadata, not per-item records).
 

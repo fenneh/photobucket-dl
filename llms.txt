@@ -1,0 +1,106 @@
+# photobucket-dl
+
+> CLI tool and Python 3.10+ client for downloading original-quality photos and videos from your own Photobucket account via Photobucket's private GraphQL API and presigned S3 URLs.
+
+## Install
+
+```bash
+pip install photobucket-dl            # core (requests>=2.31)
+pip install 'photobucket-dl[browser]' # adds browser-cookie3>=0.19 for auto cookie lookup
+uvx photobucket-dl --help             # run without installing
+```
+
+## CLI
+
+Invocation: `photobucket-dl [options]` or `python -m photobucket_dl [options]`.
+
+Options:
+- `-o`, `--output PATH` - output directory (default: `./photobucket`)
+- `--cookie VALUE` - `app_auth` Firebase JWT cookie value from `app.photobucket.com`
+- `--cookie-file PATH` - path to a file containing the `app_auth` cookie value (stripped)
+- `-j`, `--workers INT` - parallel download worker threads (default: `6`)
+- `-v`, `--verbose` - print every downloaded (`OK`) or skipped (`-`) file
+- `--version` - print `photobucket-dl <version>` and exit
+
+Auth resolution order:
+1. `--cookie`
+2. `--cookie-file`
+3. `PHOTOBUCKET_AUTH` environment variable
+4. `browser-cookie3` (if installed): scans `firefox`, `chrome`, `chromium`, `edge`, `brave` in order for cookie `app_auth` on domain `photobucket.com`
+
+Before making network requests, the CLI base64url-decodes the JWT payload without verifying its signature to check `exp` (aborts if expired) and extract `sub` or `user_id`.
+
+Exit codes:
+- `0` - all downloads succeeded or skipped (or account has 0 buckets)
+- `1` - one or more file downloads failed, or startup JWT decode/expiry/claim validation failed
+- `2` - no auth cookie found, or `AuthError` raised by the GraphQL API
+
+Output layout:
+- Files: `<output>/<bucket title>/<album path>/<filename>` (`_root` when an item is not in any named album). Names are sanitized via `safe_name()` (replaces `<>:"/\|?*` and `\x00-\x1f` with `_`, strips trailing dots, max 120 chars).
+- Filename selection priority: `originalFilename` -> `filename` -> `title` -> `id`. If no `.` is present, appends the extension from the presigned URL path when `len(ext) <= 6`.
+- Manifest: `<output>/manifest.json` with shape `{"user_id": str, "buckets": [{"id": str, "title": str, "media_count": int}]}`.
+- Resume: skips existing files where `st_size > 0` and (`fileSize` is `None` or `st_size == fileSize`). Active downloads stream to `<target>.part` and rename atomically on completion.
+
+## Environment variables
+
+- `PHOTOBUCKET_AUTH` - value of the `app_auth` cookie from `app.photobucket.com` (used when `--cookie` and `--cookie-file` are not passed)
+
+## Python API
+
+Package version: `photobucket_dl.__version__`.
+
+### `photobucket_dl.client`
+
+Constants:
+- `GRAPHQL_ENDPOINT = "https://app.photobucket.com/api/graphql/v2"`
+- `USER_AGENT` - Chrome-like User-Agent string sent on GraphQL and S3 requests
+
+Exceptions:
+- `AuthError(RuntimeError)` - HTTP 401/403 or GraphQL `UNAUTHENTICATED`/`FORBIDDEN` or message containing `"Unauthenticated"`/`"Unauthenticed"`
+- `GraphQLError(RuntimeError)` - non-auth GraphQL errors, HTTP errors, exhausted retries, or non-200 S3 responses
+
+Dataclasses:
+- `Bucket(id: str, title: str, bucket_type: str | None, total_media: int)`
+- `Album(id: str, title: str, parent_id: str | None, bucket_id: str, sub_album_count: int)`
+- `Media(id: str, album_id: str | None, filename: str, original_filename: str | None, title: str | None, is_video: bool, media_type: str | None, file_size: int | None, album_path: str = "")` (defined in module; `list_media()` currently returns raw GraphQL dicts)
+
+`Client(jwt: str)`:
+Maintains two `requests.Session` instances: `self.session` (GraphQL headers including `authorization`, `Origin`, `Referer`, Apollo client headers) and `self.s3` (`User-Agent` only, because S3 presigned URLs reject Photobucket headers).
+
+Methods:
+- `gql(query: str, variables: dict, op_name: str) -> dict` - POSTs to `GRAPHQL_ENDPOINT` (60s timeout). Retries up to 5 times with `2 ** attempt` sleep on HTTP 429/500/502/503/504. Returns `data` dict.
+- `list_buckets(user_id: str) -> list[Bucket]` - paginates `BucketsByUserId` (`limit=50`).
+- `list_albums(bucket_id: str) -> list[Album]` - BFS over full album tree via `BucketAlbums` using `subAlbumCount > 0`.
+- `list_media(bucket_id: str, album_id: str | None) -> list[dict]` - paginates `BucketMediaByAlbumId` (`limit=100`). Passing `album_id=None` returns all bucket media including items inside sub-albums.
+- `fetch_signed_urls(bucket_id: str, media_ids: list[str]) -> dict[str, str]` - batches `BucketMediaByIds` in chunks of 50 IDs; returns `{media_id: signedUrl}` for original files.
+- `download(url: str, target: Path, expected_size: int | None = None) -> str` - streams S3 presigned URL (120s timeout, 64 KiB chunks) via `<target>.part` then `tmp.replace(target)`. Returns `"ok"` or `"skip"`; unlinks `.part` and raises on failure.
+
+### `photobucket_dl.queries`
+
+Raw GraphQL operation strings:
+- `BUCKETS_BY_USER_ID` (`BucketsByUserId`)
+- `BUCKET_ALBUMS` (`BucketAlbums`)
+- `BUCKET_MEDIA_BY_ALBUM_ID` (`BucketMediaByAlbumId`)
+- `BUCKET_MEDIA_BY_IDS` (`BucketMediaByIds`)
+
+### `photobucket_dl.cli`
+
+Helper and orchestration functions:
+- `main(argv: list[str] | None = None) -> int`
+- `build_parser() -> argparse.ArgumentParser`
+- `resolve_auth(args: argparse.Namespace) -> tuple[str, str]`
+- `decode_jwt_unverified(token: str) -> dict`
+- `try_browser_cookie() -> str | None`
+- `safe_name(s: str) -> str`
+- `album_path(by_id: dict[str, Album], album: Album) -> str`
+- `pick_filename(media: dict, fallback_url: str | None) -> str`
+- `enumerate_bucket(client: Client, bucket_id: str, log) -> tuple[list[dict], list[Album]]`
+- `dedupe_media(media: list[dict]) -> dict[str, dict]`
+- `run_download(client: Client, user_id: str, output: Path, workers: int, verbose: bool) -> int`
+
+## Caveats
+
+- Uses Photobucket's undocumented private GraphQL API; schema or field changes on `app.photobucket.com` will require updating `photobucket_dl/queries.py`.
+- `app_auth` Firebase JWTs expire after ~1 hour. Long exports may fail mid-run with `AuthError`; supply a refreshed cookie and re-run to resume.
+- Presigned S3 URLs are short-lived and reject `Origin`/`Referer`/`authorization` headers.
+- Only accesses accounts the authenticated user owns.
